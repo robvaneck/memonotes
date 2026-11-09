@@ -163,7 +163,10 @@ impl MemosClient {
     }
 
     pub fn check_connection(&self) -> Result<()> {
-        let user = self.get_json(self.endpoint("auth/me")?)?;
+        let user = match self.get_json_allow_not_found(self.endpoint("auth/me")?)? {
+            Some(user) => user,
+            None => self.get_json(self.endpoint("auth/sessions/current")?)?,
+        };
         ensure!(user.is_object(), tr("api.memos.error.user_object_missing"));
         Ok(())
     }
@@ -414,6 +417,15 @@ impl MemosClient {
     }
 
     fn get_json(&self, endpoint: Url) -> Result<Value> {
+        self.get_json_response(endpoint, false)?
+            .context(tr("api.memos.error.invalid_json_response"))
+    }
+
+    fn get_json_allow_not_found(&self, endpoint: Url) -> Result<Option<Value>> {
+        self.get_json_response(endpoint, true)
+    }
+
+    fn get_json_response(&self, endpoint: Url, allow_not_found: bool) -> Result<Option<Value>> {
         let response = self
             .client
             .get(endpoint)
@@ -421,6 +433,9 @@ impl MemosClient {
             .send()
             .context(tr("api.memos.error.server_unreachable"))?;
         let status = response.status();
+        if allow_not_found && status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !status.is_success() {
             bail!(crate::tr_format!(
                 "api.memos.error.request_http_status",
@@ -429,6 +444,7 @@ impl MemosClient {
         }
         response
             .json()
+            .map(Some)
             .context(tr("api.memos.error.invalid_json_response"))
     }
 
@@ -588,6 +604,50 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("authorization: bearer probe-token")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn connection_check_falls_back_to_legacy_auth_route() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let server = thread::spawn(move || -> Result<Vec<String>> {
+            let mut requests = Vec::new();
+            for (status, body) in [(404, ""), (200, "{}")] {
+                let (mut stream, _) = listener.accept()?;
+                let mut reader = BufReader::new(stream.try_clone()?);
+                let mut request = String::new();
+                reader.read_line(&mut request)?;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header)?;
+                    if header == "\r\n" || header.is_empty() {
+                        break;
+                    }
+                    if header.to_ascii_lowercase().starts_with("authorization:") {
+                        request.push_str(&header);
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+                requests.push(request);
+            }
+            Ok(requests)
+        });
+
+        let client = MemosClient::new(&format!("http://{address}"), "probe-token")?;
+        client.check_connection()?;
+        let requests = server.join().expect("mock server thread panicked")?;
+        assert!(requests[0].starts_with("GET /api/v1/auth/me HTTP/1.1"));
+        assert!(requests[1].starts_with("GET /api/v1/auth/sessions/current HTTP/1.1"));
+        assert!(requests.iter().all(|request| {
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer probe-token")
+        }));
         Ok(())
     }
 
